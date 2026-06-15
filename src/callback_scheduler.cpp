@@ -1,14 +1,12 @@
 #include "callback_scheduler.h"
-
 #include <exception>
 
 struct CallbackScheduler::Task {
     TaskId id;
     std::function<void()> callback;
     TimePoint when;
-    enum State { Pending, Executing, Done, Cancelled };
-    State state = Pending;
-    // Итератор в multimap для быстрого удаления
+    // Состояние больше не нужно: задача либо присутствует в структурах,
+    // либо удалена (отменена/выполнена).
     decltype(tasksByTime_)::iterator mapIt;
 };
 
@@ -17,10 +15,7 @@ CallbackScheduler::CallbackScheduler() {
 }
 
 CallbackScheduler::~CallbackScheduler() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stop_ = true;
-    }
+    stop_.store(true);      // атомарно, без мьютекса
     cv_.notify_one();
     if (worker_.joinable()) {
         worker_.join();
@@ -35,7 +30,6 @@ CallbackScheduler::TaskId CallbackScheduler::Schedule(
     task->id = id;
     task->callback = std::move(callback);
     task->when = when;
-    task->state = Task::Pending;
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -51,31 +45,27 @@ bool CallbackScheduler::Cancel(TaskId id) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = tasksById_.find(id);
     if (it == tasksById_.end()) {
-        return false;
+        return false;   // задача не найдена (уже выполнена или отменена)
     }
-    auto& task = it->second;
-    if (task->state == Task::Pending) {
-        task->state = Task::Cancelled;
-        tasksByTime_.erase(task->mapIt);
-        tasksById_.erase(it);
-        cv_.notify_one(); // на случай, если отменённая задача была ближайшей
-        return true;
-    }
-    // Задача уже выполняется или завершена – отменить нельзя
-    return false;
+    // Задача ещё в очереди – отменяем
+    tasksByTime_.erase(it->second->mapIt);
+    tasksById_.erase(it);
+    cv_.notify_one();   // на случай, если отменённая задача была ближайшей
+    return true;
 }
 
 void CallbackScheduler::WorkerLoop() {
-    while (true) {
+    while (!stop_) {
         std::shared_ptr<Task> taskToRun;
 
         {
             std::unique_lock<std::mutex> lock(mutex_);
 
-            // Ожидаем появления работы или сигнала остановки
-            while (!stop_ && tasksByTime_.empty()) {
-                cv_.wait(lock);
-            }
+            // Ждём, пока не появится задача или не придёт сигнал остановки
+            cv_.wait(lock, [this] {
+                return stop_.load() || !tasksByTime_.empty();
+            });
+
             if (stop_) {
                 break;
             }
@@ -84,37 +74,28 @@ void CallbackScheduler::WorkerLoop() {
             auto now = std::chrono::system_clock::now();
 
             if (firstIt->first > now) {
-                // Ждём до времени ближайшей задачи
-                cv_.wait_until(lock, firstIt->first);
+                // Ждём до наступления времени ближайшей задачи,
+                // но просыпаемся также при остановке
+                cv_.wait_until(lock, firstIt->first, [this] {
+                    return stop_.load();
+                });
                 continue;
             }
 
-            // Извлекаем задачу, время которой наступило
+            // Извлекаем задачу и сразу удаляем из структур,
+            // чтобы Cancel не мог её найти
             taskToRun = firstIt->second;
             tasksByTime_.erase(firstIt);
-
-            if (taskToRun->state != Task::Pending) {
-                // Задача была отменена или уже выполняется
-                taskToRun.reset();
-                continue;
-            }
-
-            taskToRun->state = Task::Executing;
+            tasksById_.erase(taskToRun->id);
         }
 
-        // Выполняем колбек без удержания мьютекса
+        // Исполняем callback без мьютекса
         try {
             taskToRun->callback();
         } catch (const std::exception&) {
-            // Логирование ошибки можно добавить здесь
+            // Исключение поглощается
         } catch (...) {
-            // Гарантируем, что исключение не убьёт поток
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            taskToRun->state = Task::Done;
-            tasksById_.erase(taskToRun->id);
+            // Любое исключение не убивает поток
         }
     }
 }
