@@ -3,12 +3,13 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <condition_variable>
 #include <atomic>
+#include <map>            // для std::multimap
+#include <unordered_map>  // для tasksById_
 
 using TimePoint = std::chrono::time_point<std::chrono::system_clock>;
 
@@ -39,7 +40,6 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<TaskId> nextId_{1};
 
-    // Сравнение для сортировки задач по времени
     struct Less {
         bool operator()(const TimePoint& a, const TimePoint& b) const {
             return a < b;
@@ -47,5 +47,5 @@ private:
     };
 
     std::multimap<TimePoint, std::shared_ptr<Task>, Less> tasksByTime_;
-    std::map<TaskId, std::shared_ptr<Task>> tasksById_;
+    std::unordered_map<TaskId, std::shared_ptr<Task>> tasksById_;
 };
